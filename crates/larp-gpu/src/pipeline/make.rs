@@ -209,9 +209,11 @@ impl Pending {
             expected_bytes.as_ref().is_some_and(super::blobs::on_disk_bytes),
         );
         let skip = decision == super::manifest::Warm::Skip;
-        let warmed = warm_or_make(
+        let (warmed, budget_skip) = self.compile_or_skip_warmup_with(
+            keep_resident,
             skip,
-            || {
+            super::blobs::budget_has_room,
+            |warming| {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
@@ -229,7 +231,6 @@ impl Pending {
                 }
                 (made, passed)
             },
-            || self.release_if_unasked(keep_resident),
             || {
                 forget_described();
                 let made = host();
@@ -240,8 +241,9 @@ impl Pending {
                 made
             },
         );
-        // Passed over and released: only now is it not made.
-        let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
+        // Passed over (not skipped solely for a full writer budget) and
+        // released: only now is it not made.
+        let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none() && !budget_skip);
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
         }
@@ -302,6 +304,49 @@ impl Pending {
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+    }
+
+    /// Runs `describe(warming)` (skipping when `manifest_skip` is set or when a
+    /// blob-only warm-up sees `!budget_has_room()`), releasing an unasked
+    /// pipeline or remaking it with `remake` if a draw raced meanwhile.
+    /// Returns `(made_or_none, skipped_for_budget)`.
+    fn compile_or_skip_warmup_with<T>(
+        &self,
+        keep_resident: bool,
+        manifest_skip: bool,
+        budget_has_room: impl FnOnce() -> bool,
+        describe: impl FnOnce(bool) -> (Option<T>, bool),
+        remake: impl FnOnce() -> Option<T>,
+    ) -> (Option<Option<T>>, bool) {
+        let warming = self.needs_blob_only(keep_resident);
+        let budget_skip = !manifest_skip && warming && !budget_has_room();
+        let made = warm_or_make(
+            manifest_skip || budget_skip,
+            || describe(warming),
+            || self.release_if_unasked(keep_resident),
+            remake,
+        );
+        (made, budget_skip)
+    }
+
+    /// Runs `host` (skipping disk-cached warm-ups via `unless_on_disk`), or
+    /// returns `None` without compiling when a blob-only warm-up sees the
+    /// writer queue byte budget is already saturated.
+    #[cfg(test)]
+    fn compile_or_skip_warmup<T>(
+        &self,
+        keep_resident: bool,
+        budget_has_room: impl FnOnce() -> bool,
+        host: impl Fn() -> Option<T>,
+    ) -> Option<Option<T>> {
+        self.compile_or_skip_warmup_with(
+            keep_resident,
+            false,
+            budget_has_room,
+            |warming| super::blobs::unless_on_disk(warming, &host),
+            || host(),
+        )
+        .0
     }
 
     /// Whether it is a compute pipeline.
@@ -3058,6 +3103,144 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn saturated_blob_budget_skips_blob_only_warmup_without_blocking_draw_requests() {
+        // 1. Blob-only warm-up skips compiling when the writer budget is saturated
+        //    and resets to NOT_QUEUED so a later draw can still request it.
+        let warmup = pending("pixel", "warmup_only");
+        warmup.queue_state.store(MAKING, Ordering::Relaxed);
+        let compiles = AtomicUsize::new(0);
+        let skipped = warmup.compile_or_skip_warmup(false, || false, || {
+            compiles.fetch_add(1, Ordering::Relaxed);
+            Some("compiled")
+        });
+        assert_eq!(skipped, None);
+        assert_eq!(compiles.load(Ordering::Relaxed), 0);
+        assert!(warmup.warmed.load(Ordering::Relaxed));
+        assert_eq!(warmup.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // Once a draw asks for that skipped pipeline, it compiles even while the
+        // writer budget stays saturated.
+        warmup.asked.store(42, Ordering::Relaxed);
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&warmup, REQUESTED), Some(true));
+        let popped = queue.pop(0).expect("draw-requested pipeline must be poppable");
+        let built = popped.compile_or_skip_warmup(false, || false, || {
+            compiles.fetch_add(1, Ordering::Relaxed);
+            Some("compiled")
+        });
+        assert_eq!(built, Some(Some("compiled")));
+        assert_eq!(compiles.load(Ordering::Relaxed), 1);
+
+        // 2. When the writer budget has room, blob-only warm-up compiles normally.
+        let with_room = pending("pixel", "with_room");
+        with_room.queue_state.store(MAKING, Ordering::Relaxed);
+        let room_compiles = AtomicUsize::new(0);
+        let room_built = with_room.compile_or_skip_warmup(
+            false,
+            super::super::blobs::budget_has_room,
+            || {
+                room_compiles.fetch_add(1, Ordering::Relaxed);
+                Some("compiled")
+            },
+        );
+        assert_eq!(room_built, Some(Some("compiled")));
+        assert_eq!(room_compiles.load(Ordering::Relaxed), 1);
+
+        // 3. Draw-requested and resident pipelines never block on or consult the
+        //    writer byte budget.
+        let draw_requested = pending("pixel", "draw_requested");
+        draw_requested.asked.store(7, Ordering::Relaxed);
+        draw_requested.queue_state.store(MAKING, Ordering::Relaxed);
+        let draw_compiles = AtomicUsize::new(0);
+        let draw_built = draw_requested.compile_or_skip_warmup(
+            false,
+            || -> bool { panic!("draw-requested pipeline must not consult writer budget") },
+            || {
+                draw_compiles.fetch_add(1, Ordering::Relaxed);
+                Some("compiled")
+            },
+        );
+        assert_eq!(draw_built, Some(Some("compiled")));
+        assert_eq!(draw_compiles.load(Ordering::Relaxed), 1);
+
+        let resident = pending("pixel", "resident");
+        resident.queue_state.store(MAKING, Ordering::Relaxed);
+        let resident_compiles = AtomicUsize::new(0);
+        let resident_built = resident.compile_or_skip_warmup(
+            true,
+            || -> bool { panic!("resident pipeline must not consult writer budget") },
+            || {
+                resident_compiles.fetch_add(1, Ordering::Relaxed);
+                Some("compiled")
+            },
+        );
+        assert_eq!(resident_built, Some(Some("compiled")));
+        assert_eq!(resident_compiles.load(Ordering::Relaxed), 1);
+
+        // 4. Racing draw ask arriving before release_if_unasked still compiles.
+        let racing = pending("pixel", "racing");
+        racing.queue_state.store(MAKING, Ordering::Relaxed);
+        let racing_compiles = AtomicUsize::new(0);
+        let racing_built = racing.compile_or_skip_warmup(
+            false,
+            || {
+                racing.asked.store(99, Ordering::Relaxed);
+                false
+            },
+            || {
+                racing_compiles.fetch_add(1, Ordering::Relaxed);
+                Some("compiled")
+            },
+        );
+        assert_eq!(racing_built, Some(Some("compiled")));
+        assert_eq!(racing_compiles.load(Ordering::Relaxed), 1);
+        assert!(!racing.warmed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn manifest_skip_and_budget_skip_reconcile_counts_and_races() {
+        // Manifest-skipped pipelines still count as passed-over and skipped even when the
+        // writer budget has no room, without describing or consulting budget_has_room.
+        let manifest = pending("pixel", "manifest_skip");
+        let (made, budget_skip) = manifest.compile_or_skip_warmup_with(
+            false,
+            true,
+            || -> bool { panic!("manifest skip must not consult writer budget") },
+            |_| panic!("manifest skip must not describe"),
+            || -> Option<&str> { panic!("manifest skip must not remake while unasked") },
+        );
+        assert_eq!((made, budget_skip), (None, false));
+        assert_eq!(passed_over_counted(true, made.is_none() && !budget_skip), (true, true));
+
+        // Budget-saturated skips release without incrementing PASSED_OVER or manifest::SKIPPED.
+        let budgeted = pending("pixel", "budget_skip");
+        let (made, budget_skip) = budgeted.compile_or_skip_warmup_with(
+            false,
+            false,
+            || false,
+            |_| panic!("budget skip must not describe"),
+            || -> Option<&str> { panic!("budget skip must not remake while unasked") },
+        );
+        assert_eq!((made, budget_skip), (None, true));
+        assert_eq!(passed_over_counted(false, made.is_none() && !budget_skip), (false, false));
+
+        // A draw racing during a budget skip still builds via remake and is not counted as skipped.
+        let raced = pending("pixel", "budget_raced");
+        let (made, budget_skip) = raced.compile_or_skip_warmup_with(
+            false,
+            false,
+            || {
+                raced.asked.store(12, Ordering::Relaxed);
+                false
+            },
+            |_| panic!("budget skip must not describe"),
+            || Some("remade"),
+        );
+        assert_eq!((made, budget_skip), (Some(Some("remade")), true));
+        assert_eq!(passed_over_counted(false, made.is_none() && !budget_skip), (false, false));
     }
 
     #[test]

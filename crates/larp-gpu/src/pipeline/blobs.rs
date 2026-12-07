@@ -854,11 +854,13 @@ struct Counts {
     absent: AtomicU64,
     damaged: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+    /// failed; `GetCachedBlob` calls that failed; entries dropped when the
+    /// writer queue byte budget was saturated.
     written: AtomicU64,
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    dropped: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -884,6 +886,7 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -1049,6 +1052,109 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(bytes))
 }
 
+/// Maximum queued pipeline blob bytes awaiting background disk write.
+const MAX_QUEUE_BYTES: usize = 64 << 20;
+
+/// Non-blocking byte-bounded gate for the background blob writer queue.
+struct QueueBudget {
+    limit: usize,
+    used: Mutex<usize>,
+}
+
+impl QueueBudget {
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: Mutex::new(0) }
+    }
+
+    /// Reserves `bytes` without blocking if queued writes remain within `limit`.
+    ///
+    /// Rejects `bytes > limit` even when `used == 0` so peak queued blob RAM
+    /// never overshoots `limit`, and returns `false` without blocking once
+    /// saturated so pipeline creation never stalls on disk I/O.
+    fn try_acquire(&self, bytes: usize) -> bool {
+        if bytes > self.limit {
+            return false;
+        }
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if *used > self.limit - bytes {
+            return false;
+        }
+        *used += bytes;
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(bytes);
+    }
+
+    fn has_room(&self) -> bool {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) < self.limit
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Target budget released when a [`Reservation`] is dropped.
+enum BudgetRef {
+    Static(&'static QueueBudget),
+    #[cfg(test)]
+    Shared(Arc<QueueBudget>),
+}
+
+impl BudgetRef {
+    fn reserve(self, bytes: usize) -> Option<Reservation> {
+        let ok = match &self {
+            Self::Static(budget) => budget.try_acquire(bytes),
+            #[cfg(test)]
+            Self::Shared(budget) => budget.try_acquire(bytes),
+        };
+        if ok {
+            Some(Reservation { budget: self, bytes })
+        } else {
+            None
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        match self {
+            Self::Static(budget) => budget.release(bytes),
+            #[cfg(test)]
+            Self::Shared(budget) => budget.release(bytes),
+        }
+    }
+}
+
+/// RAII byte reservation held by a queued writer job so every exit path
+/// (successful write, I/O error, queue-send failure, or receiver shutdown)
+/// releases the originating budget exactly once.
+struct Reservation {
+    budget: BudgetRef,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+/// Process-wide writer queue byte budget used by [`keep`].
+///
+/// Tests inject an isolated `Arc<QueueBudget>` via `keep_with_budget` instead
+/// of sharing this static so parallel tests never contend on or exhaust the
+/// global 64 MiB budget; preserve that injection seam across refactors.
+static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
+
+/// Whether the background writer queue byte budget is currently below the
+/// 64 MiB limit (`MAX_QUEUE_BYTES`).
+pub(super) fn budget_has_room() -> bool {
+    WRITER_BUDGET.has_room()
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
@@ -1061,6 +1167,7 @@ enum Job {
         name: String,
         blob: Arc<[u8]>,
         replace: bool,
+        reservation: Reservation,
     },
     /// The list of the title's creations, and the counts' line after it.
     Created,
@@ -1069,8 +1176,30 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
+}
+
+#[cfg(test)]
+fn keep_with_budget(
+    store: &Store,
+    budget: &Arc<QueueBudget>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> bool {
+    keep_with_sender(store, BudgetRef::Shared(Arc::clone(budget)), writer(), name, blob, replace)
+}
+
+fn keep_with_sender(
+    store: &Store,
+    budget: BudgetRef,
+    sender: Option<&Mutex<Sender<Job>>>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> bool {
     let (Some(dir), Some(pack)) = (&store.entries, &store.pack) else {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         // Publish a positive count before inserting into `pending` so a
         // concurrent reader loading `pending_count` cannot skip the mutex
@@ -1084,8 +1213,17 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
             hook();
         }
         store.pending_count.store(pending.len(), Ordering::Release);
-        return;
+        return true;
     };
+    let Some(reservation) = budget.reserve(blob.len()) else {
+        COUNTS.dropped.fetch_add(1, Relaxed);
+        return false;
+    };
+    let Some(sender) = sender else {
+        drop(reservation);
+        return false;
+    };
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     // Publish a positive count before inserting into `pending` (while holding
     // `pending`'s mutex) so a lock-free `pending_count` load in `read()` /
     // `on_disk()` can never observe 0 once the entry is visible in the map.
@@ -1097,19 +1235,29 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
     store.pending_count.store(pending.len(), Ordering::Release);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
-        dir: dir.clone(),
-        pack: pack.clone(),
-        pending: store.pending.clone(),
-        pending_count: store.pending_count.clone(),
-        name: name.to_owned(),
-        blob,
-        replace,
-    }) {
+    let sent = sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Job::Entry {
+            dir: dir.clone(),
+            pack: pack.clone(),
+            pending: store.pending.clone(),
+            pending_count: store.pending_count.clone(),
+            name: name.to_owned(),
+            blob,
+            replace,
+            reservation,
+        })
+        .is_ok();
+    if !sent {
         pending.remove(name);
+        if pending.is_empty() && pending.capacity() > 1024 {
+            pending.shrink_to(256);
+        }
         store.pending_count.store(pending.len(), Ordering::Release);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
+    sent
 }
 
 /// The entries given to the writer and not written yet.
@@ -1124,52 +1272,65 @@ pub(crate) fn queue_peak() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, pending_count: &AtomicUsize, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+fn forget(pending: &Pending, pending_count: &AtomicUsize, name: &str, blob: &Arc<[u8]>, reservation: Reservation) {
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            pending.remove(name);
+        }
+        if pending.is_empty() && pending.capacity() > 1024 {
+            pending.shrink_to(256);
+        }
         pending_count.store(pending.len(), Ordering::Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    drop(reservation);
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Entry { dir, pack, pending, pending_count, name, blob, replace, reservation } => {
+            write(&dir, &pack, &name, &blob, replace);
+            drop(pack);
+            forget(&pending, &pending_count, &name, &blob, reservation);
+        }
+        Job::Created => {
+            save_created();
+            say("a save of the list");
+        }
+    }
+}
+
+fn writer() -> Option<&'static Mutex<Sender<Job>>> {
+    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                for job in jobs {
+                    run_job(job);
+                }
+            });
+            match spawned {
+                Ok(_) => Some(Mutex::new(sender)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pack, pending, pending_count, name, blob, replace } => {
-                        write(&dir, &pack, &name, &blob, replace);
-                        drop(pack);
-                        forget(&pending, &pending_count, &name, &blob);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
-        }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer().is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): appended into the active
@@ -1309,6 +1470,7 @@ fn say(at: &str) {
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+        dropped = COUNTS.dropped.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         writes = %COUNTS.write.text(),
@@ -1319,8 +1481,9 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         thread and their MB, entries dropped due to writer byte budget saturation, its queue now and at most, \
+         and the times: writes, GetCachedBlob, reads, creation with a blob and without by kind, and the MB of \
+         the blobs created with by kind"
     );
 }
 
