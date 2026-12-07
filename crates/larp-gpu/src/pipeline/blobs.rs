@@ -42,9 +42,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -95,12 +95,104 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+/// Bounds concurrent background cold D3D12 driver compiles (`create(None)`),
+/// each of which can allocate ~400-600 MB working set inside the driver.
+/// Cached blob loads (`create(Some)`), shader translations, and disk I/O do
+/// not acquire a permit, so startup workers can utilize all logical CPUs
+/// safely on 16-24 GiB machines.
+struct CompileGate {
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+impl CompileGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new((0, usize::MAX)), cv: Condvar::new() }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let limit = limit.max(1);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = limit;
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn acquire(&self) -> CompilePermit<'_> {
+        self.acquire_unless(|| false).expect("unconditional acquire always returns a permit")
+    }
+
+    fn acquire_unless(&self, bypass: impl Fn() -> bool) -> Option<CompilePermit<'_>> {
+        if bypass() {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.0 >= state.1 {
+            if bypass() {
+                return None;
+            }
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.0 += 1;
+        Some(CompilePermit(self))
+    }
+
+    fn notify_all(&self) {
+        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.saturating_sub(1);
+        self.cv.notify_one();
+    }
+}
+
+struct CompilePermit<'a>(&'a CompileGate);
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+static COMPILE_GATE: CompileGate = CompileGate::new();
+
+/// Sets the maximum number of concurrent background cold driver compiles
+/// (`create(None)`). In-play title waits and draw-requested worker compiles
+/// bypass this gate so draws never stall behind background warmup compiles.
+pub(crate) fn set_compile_limit(limit: usize) {
+    COMPILE_GATE.set_limit(limit);
+}
+
+/// Wakes workers waiting in [`COMPILE_GATE`] so one marked urgent by a waiting
+/// draw can observe its flag and bypass the gate immediately.
+pub(crate) fn wake_compile_gate() {
+    COMPILE_GATE.notify_all();
+}
+
+/// Encodes a 16-byte binary blob key as 32 lower-case ASCII hex bytes on the
+/// stack (no heap allocation).
+fn hex16_buf(bytes: &[u8; 16]) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 struct Store {
     entries: Option<PathBuf>,
     pack: Option<Arc<pack::PackStore>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// Number of entries currently in `pending`, updated under `pending`'s
+    /// lock so readers can skip locking when the writer queue is empty.
+    pending_count: Arc<AtomicUsize>,
     /// What `pending` retains for this process, with no `entries`
     /// ([`retain`]): untouched while there is a writer. Always locked after
     /// `pending`.
@@ -109,6 +201,15 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// Test-only hook invoked inside [`keep`] right after inserting into
+    /// `pending` while still holding `pending`'s mutex, to verify that
+    /// concurrent readers observe a positive `pending_count`.
+    #[cfg(test)]
+    keep_after_insert_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only hook invoked inside [`read`] right after loading
+    /// `pending_count` to prove a concurrent reader observed the positive count.
+    #[cfg(test)]
+    read_count_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -189,11 +290,24 @@ impl Store {
         let pack = entries
             .as_ref()
             .map(|dir| Arc::new(pack::PackStore::open(dir.clone(), segment_max_bytes)));
-        Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self {
+            entries,
+            pack,
+            pending: Arc::default(),
+            pending_count: Arc::new(AtomicUsize::new(0)),
+            retained: Mutex::default(),
+            retained_cap,
+            #[cfg(test)]
+            keep_after_insert_hook: Mutex::new(None),
+            #[cfg(test)]
+            read_count_hook: Mutex::new(None),
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending_count.load(Ordering::Acquire) > 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+        {
             return true;
         }
         let (Some(dir), Some(pack)) = (&self.entries, &self.pack) else {
@@ -208,6 +322,34 @@ impl Store {
             }
         }
         std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    }
+
+    fn on_disk_bytes(&self, key: &[u8; 16]) -> bool {
+        if self.on_disk_bytes_indexed(key) {
+            return true;
+        }
+        let (Some(dir), Some(pack)) = (&self.entries, &self.pack) else {
+            return false;
+        };
+        if !pack.may_have_loose(key) {
+            return false;
+        }
+        let buf = hex16_buf(key);
+        let name = std::str::from_utf8(&buf).unwrap();
+        std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    }
+
+    /// Pure in-memory check against the pending queue and the packfile index
+    /// (never issues filesystem `metadata` syscalls for legacy loose shards).
+    fn on_disk_bytes_indexed(&self, key: &[u8; 16]) -> bool {
+        if self.pending_count.load(Ordering::Acquire) > 0 {
+            let buf = hex16_buf(key);
+            let name = std::str::from_utf8(&buf).unwrap();
+            if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+                return true;
+            }
+        }
+        self.pack.as_ref().is_some_and(|pack| pack.contains(key))
     }
 }
 
@@ -487,6 +629,13 @@ thread_local! {
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Compile-gate bypass state for worker threads: `(bypass_now, urgent_flag)`.
+    /// `bypass_now` is set when a worker pops an already-asked (`REQUESTED`)
+    /// pipeline; `urgent_flag` references the worker's static urgent slot so a
+    /// waiting draw can wake a worker blocked in `COMPILE_GATE` independently
+    /// of thread-priority handle duplication.
+    static COMPILE_BYPASS: std::cell::Cell<(bool, Option<&'static AtomicBool>)> =
+        const { std::cell::Cell::new((false, None)) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -505,10 +654,23 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
     store()?.entries.as_deref()
 }
 
-/// Whether the blob named `name` is queued for the writer or on disk
-/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
-pub(crate) fn on_disk(name: &str) -> bool {
-    store().is_some_and(|store| store.on_disk(name))
+/// Initializes the blob store (opening and mapping existing packfile segments)
+/// eagerly so `make::listed` can overlap it with `manifest::load`.
+pub(crate) fn warm_store() {
+    let _ = store();
+}
+
+/// Whether the blob named by `key` (the 16-byte binary form of a 32-hex blob
+/// name) is queued for the writer, in the packfile store, or in a legacy loose
+/// file ([`Store::on_disk_bytes`]).
+pub(crate) fn on_disk_bytes(key: &[u8; 16]) -> bool {
+    store().is_some_and(|store| store.on_disk_bytes(key))
+}
+
+/// Whether the blob named by `key` is already in memory (`pending` or the
+/// packfile index) without issuing filesystem metadata calls.
+pub(crate) fn on_disk_bytes_indexed(key: &[u8; 16]) -> bool {
+    store().is_some_and(|store| store.on_disk_bytes_indexed(key))
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -529,6 +691,34 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 /// another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
+}
+
+fn compile_gate_bypassed() -> bool {
+    if IN_PLAY_NOW.with(std::cell::Cell::get) {
+        return true;
+    }
+    let (bypass_now, flag) = COMPILE_BYPASS.with(std::cell::Cell::get);
+    bypass_now || flag.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+/// Runs `f` allowing cold compiles (`create(None)`) to bypass [`COMPILE_GATE`]
+/// immediately when `bypass_now` is true (a `REQUESTED` pipeline) or
+/// dynamically if `urgent_flag` becomes true while waiting (a draw asked for
+/// this worker's pipeline mid-wait).
+pub(crate) fn with_compile_gate_bypass<R>(
+    bypass_now: bool,
+    urgent_flag: Option<&'static AtomicBool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore((bool, Option<&'static AtomicBool>));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMPILE_BYPASS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = COMPILE_BYPASS.with(|c| c.replace((bypass_now, urgent_flag)));
+    let _restore = Restore(prev);
+    f()
 }
 
 /// Runs `f` counting the pipelines it creates as in play: made by a title
@@ -573,7 +763,14 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, in the packfile store,
 /// or in a legacy loose blob file.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    let pending_count = store.pending_count.load(Ordering::Acquire);
+    #[cfg(test)]
+    if let Some(hook) = store.read_count_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        hook(pending_count);
+    }
+    if pending_count > 0
+        && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
+    {
         return Found::Blob(pack::BlobData::shared(blob.clone()));
     }
     let (Some(dir), Some(pack)) = (&store.entries, &store.pack) else {
@@ -721,9 +918,10 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
-/// Pipelines not created because their entry was there ([`unless_on_disk`])
-/// and nothing asked for them: counted by `super::make` once released, so one
-/// a draw asked for meanwhile, and that is made after all, is not counted.
+/// Pipelines not created because their entry was already on disk and nothing
+/// asked for them: counted by `super::make` both on the startup fast-skip path
+/// (`try_fast_skip_listed`) and when released after `Pending::make`, so one a
+/// draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -802,6 +1000,7 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    let _permit = COMPILE_GATE.acquire_unless(compile_gate_bypassed);
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
@@ -858,6 +1057,7 @@ enum Job {
         dir: PathBuf,
         pack: Arc<pack::PackStore>,
         pending: Arc<Pending>,
+        pending_count: Arc<AtomicUsize>,
         name: String,
         blob: Arc<[u8]>,
         replace: bool,
@@ -872,20 +1072,42 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(dir), Some(pack)) = (&store.entries, &store.pack) else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+        // Publish a positive count before inserting into `pending` so a
+        // concurrent reader loading `pending_count` cannot skip the mutex
+        // while the entry is being inserted.
+        if store.retained_cap > 0 && blob.len() as u64 <= store.retained_cap {
+            store.pending_count.store(pending.len().saturating_add(1), Ordering::Release);
+        }
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+        #[cfg(test)]
+        if let Some(hook) = store.keep_after_insert_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            hook();
+        }
+        store.pending_count.store(pending.len(), Ordering::Release);
         return;
     };
+    // Publish a positive count before inserting into `pending` (while holding
+    // `pending`'s mutex) so a lock-free `pending_count` load in `read()` /
+    // `on_disk()` can never observe 0 once the entry is visible in the map.
+    store.pending_count.store(pending.len().saturating_add(1), Ordering::Release);
     pending.insert(name.to_owned(), blob.clone());
+    #[cfg(test)]
+    if let Some(hook) = store.keep_after_insert_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        hook();
+    }
+    store.pending_count.store(pending.len(), Ordering::Release);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pack: pack.clone(),
         pending: store.pending.clone(),
+        pending_count: store.pending_count.clone(),
         name: name.to_owned(),
         blob,
         replace,
     }) {
         pending.remove(name);
+        store.pending_count.store(pending.len(), Ordering::Release);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
@@ -902,10 +1124,11 @@ pub(crate) fn queue_peak() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+fn forget(pending: &Pending, pending_count: &AtomicUsize, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         pending.remove(name);
+        pending_count.store(pending.len(), Ordering::Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
@@ -924,10 +1147,10 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pack, pending, name, blob, replace } => {
+                    Job::Entry { dir, pack, pending, pending_count, name, blob, replace } => {
                         write(&dir, &pack, &name, &blob, replace);
                         drop(pack);
-                        forget(&pending, &name, &blob);
+                        forget(&pending, &pending_count, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
@@ -1016,9 +1239,9 @@ fn write_loose(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 }
 
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// every 20 s, when the title created pipelines the list lacks, the warm
+/// manifest changed, or entries were written since the last time, the writer
+/// appends to the list, flushes the manifest, and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1027,12 +1250,22 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::manifest::is_dirty() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Queues a manifest/list save on the writer thread if the warm manifest has
+/// unsaved changes (e.g. right after the startup hold finishes), so a freshly
+/// rebuilt manifest is persisted even if no new blobs were written or the
+/// process exits before a periodic save.
+pub(crate) fn flush_manifest_if_dirty() {
+    if super::manifest::is_dirty() {
+        send(Job::Created);
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

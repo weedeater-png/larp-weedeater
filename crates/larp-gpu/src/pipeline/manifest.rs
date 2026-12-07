@@ -34,8 +34,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
@@ -47,8 +47,8 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 13] = [
+/// runtime knobs, UI/display/input settings, logging and this switch itself.
+const RUNTIME_ONLY: [&str; 33] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -62,9 +62,37 @@ const RUNTIME_ONLY: [&str; 13] = [
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_WARM_MANIFEST",
+    "LARP_FRAME_RATE",
+    "LARP_REFLEX",
+    "LARP_REFLEX_SLEEP",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_COPY_MEMO",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_MEMORY_ORPHANS",
+    "LARP_MFG_UNLOCKER",
+    "LARP_FG_BACKEND",
+    "LARP_PROMPTS",
+    "LARP_TRAINER",
+    "LARP_AUDIO_LOCK",
+    "LARP_XMA_PRIORITY",
+    "LARP_DISPLAY_MODE",
+    "LARP_STRETCH",
+    "LARP_PERF_OVERLAY",
+    "LARP_NO_ADVISOR",
+    "LARP_CONTROLS",
+    "LARP_CONTROLS_INI",
+    "LARP_WHEEL_SCROLL_INVERT",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 7] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_PANEL_",
+    "LARP_MOUSE_",
+    "LARP_DS_",
+    "LARP_VEHICLE_",
+    "LARP_HAPTICS_",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +150,10 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: RwLock<State>,
+    /// Lock-free mirror of `state.dirty` so periodic saves can check whether
+    /// the manifest needs flushing without taking a lock.
+    dirty: AtomicBool,
 }
 
 struct State {
@@ -135,8 +166,12 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn read_state(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
+    loaded.state.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_state(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
+    loaded.state.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -170,13 +205,21 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded {
+        mode,
+        path,
+        identity,
+        state: RwLock::new(State { entries, dirty: false }),
+        dirty: AtomicBool::new(false),
+    };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    } else if found == "another build's, replaced at the next save" {
+        tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: invalidated, rebuilding");
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -187,12 +230,22 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
-/// The blob's name the manifest has for the title pipeline with `key`.
-pub(crate) fn expected(key: &str) -> Option<String> {
+/// The blob's 16-byte binary name the manifest has for the title pipeline with
+/// `key`, without allocating a hex `String`.
+pub(crate) fn expected_bytes(key: &str) -> Option<[u8; 16]> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    read_state(loaded).entries.get(&key).copied()
+}
+
+/// The blob's name the manifest has for the title pipeline with `key`.
+pub(crate) fn expected(key: &str) -> Option<String> {
+    expected_bytes(key).map(|name| to_hex(&name))
+}
+
+/// Whether the loaded manifest has unsaved changes since its last read/flush.
+pub(crate) fn is_dirty() -> bool {
+    MANIFEST.get().is_some_and(|loaded| loaded.dirty.load(Ordering::Relaxed))
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -203,9 +256,10 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
-    let mut state = state(loaded);
+    let mut state = write_state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
+        loaded.dirty.store(true, Ordering::Relaxed);
     }
 }
 
@@ -226,9 +280,10 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
-    let mut state = state(loaded);
+    let mut state = write_state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
+        loaded.dirty.store(true, Ordering::Relaxed);
     }
 }
 
@@ -257,11 +312,13 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let entries: Vec<([u8; 16], [u8; 16])> = {
-        let mut state = state(loaded);
+        let mut state = write_state(loaded);
         if !state.dirty {
+            loaded.dirty.store(false, Ordering::Relaxed);
             return None;
         }
         state.dirty = false;
+        loaded.dirty.store(false, Ordering::Relaxed);
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
     let count = entries.len();
@@ -277,7 +334,8 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(e) => {
-            state(loaded).dirty = true;
+            write_state(loaded).dirty = true;
+            loaded.dirty.store(true, Ordering::Relaxed);
             Some(Err(e))
         }
     }
@@ -598,7 +656,12 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
+            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_FRAME_RATE", "LARP_REFLEX",
+            "LARP_REFLEX_SLEEP", "LARP_TEXTURE_AT_CACHE", "LARP_COPY_MEMO", "LARP_DESCRIPTOR_STRIPES",
+            "LARP_MEMORY_ORPHANS", "LARP_MFG_UNLOCKER", "LARP_FG_BACKEND", "LARP_PROMPTS", "LARP_TRAINER",
+            "LARP_DS_TRIGGERS", "LARP_DS_HAPTICS", "LARP_DISPLAY_MODE", "LARP_STRETCH", "LARP_PERF_OVERLAY",
+            "LARP_PANEL_SCALE", "LARP_MOUSE_SENS", "LARP_NO_ADVISOR", "LARP_CONTROLS", "LARP_VEHICLE_AUTO_CENTER",
+            "LARP_HAPTICS_GAIN_DB", "LARP_WHEEL_SCROLL_INVERT", "LARP_AUDIO_LOCK", "LARP_XMA_PRIORITY", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));

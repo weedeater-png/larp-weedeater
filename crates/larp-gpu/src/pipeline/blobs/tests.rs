@@ -842,3 +842,241 @@ fn packfile_rotates_segments_across_threshold_and_maps_closed_segments() {
         assert!(got.is_mapped(), "{k} should be mapped after reopen");
     }
 }
+
+#[test]
+fn on_disk_bytes_and_indexed_check_packfile_and_loose_fallback() {
+    let scratch = Scratch::new();
+    let packed = pso_named(b"bytes-packed");
+    let loose = pso_named(b"bytes-loose");
+    let missing = pso_named(b"bytes-missing");
+
+    let initial = disk(&scratch.0, A);
+    let entries_dir = initial.entries.clone().unwrap();
+    drop(initial);
+
+    write_loose(&entries_dir, &loose, BLOB_A, false);
+    let store = disk(&scratch.0, A);
+    pipeline_store_write(&store, &packed, BLOB_B);
+    await_persistence_for(&store, &packed, BLOB_B);
+
+    let packed_key = pack::hex16(&packed).unwrap();
+    let loose_key = pack::hex16(&loose).unwrap();
+    let missing_key = pack::hex16(&missing).unwrap();
+
+    // Packfile entry is observed by both full and indexed-only checks.
+    assert!(store.on_disk_bytes(&packed_key));
+    assert!(store.on_disk_bytes_indexed(&packed_key));
+
+    // Legacy loose entry is observed by `on_disk_bytes`, while `on_disk_bytes_indexed`
+    // stays purely in memory so single-threaded startup scanning never stalls on loose stats.
+    assert!(store.on_disk_bytes(&loose_key));
+    assert!(!store.on_disk_bytes_indexed(&loose_key));
+
+    // Missing entry is false for both.
+    assert!(!store.on_disk_bytes(&missing_key));
+    assert!(!store.on_disk_bytes_indexed(&missing_key));
+}
+
+#[test]
+fn compile_gate_bounds_concurrent_cold_compiles() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let gate = CompileGate::new();
+    gate.set_limit(2);
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let reached_limit = std::sync::Barrier::new(2);
+
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let gate = &gate;
+            let active = &active;
+            let peak = &peak;
+            let reached_limit = &reached_limit;
+            s.spawn(move || {
+                let _permit = gate.acquire();
+                let now = active.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                if i < 2 {
+                    reached_limit.wait();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                active.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    assert_eq!(active.load(SeqCst), 0);
+    assert_eq!(peak.load(SeqCst), 2, "concurrent cold compiles must stay within the gate limit");
+}
+
+#[test]
+fn concurrent_reader_cannot_miss_pending_blob_during_keep_publication() {
+    struct Handshake {
+        in_keep_after_insert: bool,
+        reader_observed: Option<usize>,
+    }
+
+    for disk_backed in [true, false] {
+        let scratch = Scratch::new();
+        let store = if disk_backed {
+            disk(&scratch.0, A)
+        } else {
+            Store::new(&scratch.0, Scope::NativeWindows(None), CAP)
+        };
+        let gate = Arc::new((
+            Mutex::new(Handshake {
+                in_keep_after_insert: false,
+                reader_observed: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let writer_gate = Arc::clone(&gate);
+        *store.keep_after_insert_hook.lock().unwrap() = Some(Arc::new(move || {
+            let (lock, cv) = &*writer_gate;
+            let mut st = lock.lock().unwrap();
+            st.in_keep_after_insert = true;
+            cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st.reader_observed.is_none() {
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    break;
+                }
+                let (guard, _) = cv.wait_timeout(st, rest).unwrap();
+                st = guard;
+            }
+            assert!(
+                st.reader_observed.is_some(),
+                "timed out waiting for concurrent reader to inspect pending_count (disk_backed={disk_backed})"
+            );
+        }));
+
+        let reader_gate = Arc::clone(&gate);
+        *store.read_count_hook.lock().unwrap() = Some(Arc::new(move |count| {
+            let (lock, cv) = &*reader_gate;
+            let mut st = lock.lock().unwrap();
+            st.reader_observed = Some(count);
+            cv.notify_all();
+        }));
+
+        let found = std::thread::scope(|s| {
+            let reader_store = &store;
+            let wait_gate = Arc::clone(&gate);
+            let reader = s.spawn(move || {
+                let (lock, cv) = &*wait_gate;
+                let mut st = lock.lock().unwrap();
+                while !st.in_keep_after_insert {
+                    st = cv.wait(st).unwrap();
+                }
+                drop(st);
+                read(reader_store, PSO)
+            });
+
+            keep(&store, PSO, Arc::from(BLOB_A), false);
+            reader.join().unwrap()
+        });
+
+        *store.keep_after_insert_hook.lock().unwrap() = None;
+        *store.read_count_hook.lock().unwrap() = None;
+
+        let observed = gate.0.lock().unwrap().reader_observed;
+        assert_eq!(
+            observed,
+            Some(1),
+            "reader must observe positive pending_count before map lock (disk_backed={disk_backed})"
+        );
+        assert!(
+            matches!(found, Found::Blob(ref b) if &**b == BLOB_A),
+            "concurrent reader must not miss pending blob (disk_backed={disk_backed})"
+        );
+        if disk_backed {
+            await_persistence(&store, BLOB_A);
+        }
+    }
+}
+
+#[test]
+fn requested_worker_compile_bypasses_held_compile_gate_and_urgent_wake_unblocks_waiter() {
+    static URGENT: AtomicBool = AtomicBool::new(false);
+    URGENT.store(false, Ordering::SeqCst);
+
+    let gate = CompileGate::new();
+    gate.set_limit(1);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|s| {
+        // Worker 1 holds the single background compile permit.
+        let bg_gate = &gate;
+        let bg = s.spawn(move || {
+            let _permit = bg_gate.acquire();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Worker 2 pops an already-asked (`REQUESTED`) pipeline and must
+        // bypass the held permit immediately without waiting.
+        let req_gate = &gate;
+        let requested_done = s.spawn(move || {
+            with_compile_gate_bypass(true, None, || {
+                let permit = req_gate.acquire_unless(compile_gate_bypassed);
+                assert!(permit.is_none(), "bypassed acquire must not consume a permit");
+            });
+        });
+        requested_done.join().unwrap();
+
+        // Worker 3 started as a background compile and blocked on the gate;
+        // once a draw marks its urgent flag and notifies the gate, it must
+        // wake and bypass immediately while Worker 1 still holds the permit.
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (unblocked_tx, unblocked_rx) = std::sync::mpsc::channel();
+        let boosted_gate = &gate;
+        let boosted = s.spawn(move || {
+            with_compile_gate_bypass(false, Some(&URGENT), || {
+                waiting_tx.send(()).unwrap();
+                let permit = boosted_gate.acquire_unless(compile_gate_bypassed);
+                assert!(permit.is_none(), "urgent waiter must bypass without consuming a permit");
+                unblocked_tx.send(()).unwrap();
+            });
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait until Worker 3 is waiting on the gate (cannot finish while urgent==false).
+        assert!(unblocked_rx.recv_timeout(Duration::from_millis(20)).is_err());
+
+        URGENT.store(true, Ordering::Release);
+        gate.notify_all();
+        unblocked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("urgent worker must unblock while background permit is still held");
+        boosted.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        bg.join().unwrap();
+    });
+    URGENT.store(false, Ordering::SeqCst);
+    assert_eq!(gate.state.lock().unwrap().0, 0, "all permits released");
+}
+
+#[test]
+fn with_compile_gate_bypass_and_predicate_honor_bypass_now_and_urgent_flag() {
+    static URGENT: AtomicBool = AtomicBool::new(false);
+    assert!(!compile_gate_bypassed());
+
+    // `bypass_now = true` bypasses immediately without needing the urgent flag.
+    with_compile_gate_bypass(true, None, || {
+        assert!(compile_gate_bypassed());
+    });
+    assert!(!compile_gate_bypassed(), "bypass_now must be restored on scope exit");
+
+    // `bypass_now = false` with an urgent flag transitions dynamically when raised.
+    URGENT.store(false, Ordering::SeqCst);
+    with_compile_gate_bypass(false, Some(&URGENT), || {
+        assert!(!compile_gate_bypassed());
+        URGENT.store(true, Ordering::SeqCst);
+        assert!(compile_gate_bypassed());
+    });
+    URGENT.store(false, Ordering::SeqCst);
+    assert!(!compile_gate_bypassed(), "urgent_flag must be restored on scope exit");
+}

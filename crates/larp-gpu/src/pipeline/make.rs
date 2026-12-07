@@ -196,12 +196,17 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let mode = super::manifest::mode();
+        let expected_bytes = if warming && mode != super::manifest::Mode::Off {
+            super::manifest::expected_bytes(&self.key)
+        } else {
+            None
+        };
         let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
+            mode,
             warming,
-            expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            expected_bytes.is_some(),
+            expected_bytes.as_ref().is_some_and(super::blobs::on_disk_bytes),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
@@ -210,11 +215,12 @@ impl Pending {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
-                let checked = match (decision, expected.as_deref()) {
-                    (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
-                    }
-                    _ => true,
+                let checked = if decision == super::manifest::Warm::Verify
+                    && let Some(expected) = super::manifest::expected(&self.key)
+                {
+                    super::manifest::verified(&self.key, &expected, name.as_deref())
+                } else {
+                    true
                 };
                 if made.is_some() || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
@@ -1331,7 +1337,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    if !try_fast_skip_listed(&p) {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1447,22 +1455,86 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
+/// Atomically marks an unqueued, unasked, non-resident pipeline as already
+/// warmed from its on-disk blob without routing it through `QUEUE` or waking
+/// a worker. Serialized under `QUEUE` against concurrent `ready()`/`created()`.
+fn try_mark_warmed_unasked(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.world.load(Ordering::Relaxed)
+        || p.made.get().is_some()
+        || p.warmed.load(Ordering::Relaxed)
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    p.warmed.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Fast-skips a non-resident graphics pipeline during the startup hold
+/// ([`listed`] and the title's startup [`created`] burst) when the warm
+/// manifest is on (`Mode::On`) and the packfile index (or pending queue)
+/// confirms its blob is already present in memory. Avoids queueing tens of
+/// thousands of already-warm pipelines only for workers to immediately release
+/// them, without blocking the caller on legacy loose-file `metadata` syscalls.
+fn try_fast_skip_listed(p: &Pending) -> bool {
+    if !HOLD.load(Ordering::Relaxed)
+        || super::manifest::mode() != super::manifest::Mode::On
+        || p.computes()
+        || p.base.is_some()
+        || keep_graphics_pipelines()
+        || keep_drawn_pipeline(&p.key)
+        || p.world.load(Ordering::Relaxed)
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.warmed.load(Ordering::Relaxed)
+        || p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || p.shaders.is_empty()
+        || super::skipped_shader(&p.shaders).is_some()
+    {
+        return false;
+    }
+    let Some(expected) = super::manifest::expected_bytes(&p.key) else {
+        return false;
+    };
+    if !super::blobs::on_disk_bytes_indexed(&expected) {
+        return false;
+    }
+    if !try_mark_warmed_unasked(p) {
+        return false;
+    }
+    FAST_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+    super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        // Before any listed pipeline is queued: those it names are then
-        // passed over undescribed (`Pending::make`).
-        super::manifest::load();
+        // Load the warm manifest (which hashes the executable) and open/mmap
+        // the packfile store in parallel before queuing listed pipelines so
+        // manifest hits fast-skip directly against the in-memory pack index.
+        std::thread::scope(|s| {
+            let store = s.spawn(super::blobs::warm_store);
+            super::manifest::load();
+            let _ = store.join();
+        });
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut fast_skipped, mut variants] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            if try_fast_skip_listed(&p) {
+                fast_skipped += 1;
+            } else {
+                queue(&p);
+                queued += 1;
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1497,8 +1569,9 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + fast_skipped + without_shader,
             queued,
+            fast_skipped,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1609,6 +1682,10 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Non-resident warm-manifest pipelines fast-skipped directly during startup
+/// without entering `QUEUE` ([`try_fast_skip_listed`]).
+static FAST_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -1665,6 +1742,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    super::blobs::flush_manifest_if_dirty();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1673,6 +1751,7 @@ fn progress() {
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                     tracing::info!(
                         made,
+                        fast_skipped = FAST_SKIPPED.load(Ordering::Relaxed),
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1958,11 +2037,16 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
+    let compile_limit = match asked {
+        Some(n) => n,
+        None => memory_cap(ram_gib),
+    };
+    super::blobs::set_compile_limit(compile_limit);
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, compile_limit, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
 
@@ -2008,11 +2092,20 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): one for each logical processor, up to 24, on machines
+/// with at least 16 GiB of RAM (reported as >12 GiB). Cold D3D12 driver
+/// compiles (`create(None)`) are bounded separately by
+/// [`super::blobs::set_compile_limit`] to [`memory_cap`], so cached blob loads
+/// and shader translations use all logical processors on 16-24 GiB PCs. On
+/// low-RAM (<=12 GiB, e.g. 8 GiB reported as 7) or unknown-RAM hosts, the
+/// previous `memory_cap` worker limit stays in place to avoid paging pressure.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    let target = if ram_gib.is_none_or(|gb| gb <= 12) {
+        logical.clamp(2, 24).min(memory_cap(ram_gib))
+    } else {
+        logical.clamp(2, 24)
+    };
+    target.max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2064,6 +2157,9 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
+                        if let Some(flag) = WORKER_URGENT.get(i) {
+                            flag.store(false, Ordering::Release);
+                        }
                         let asked = Instant::now();
                         let p = next(i);
                         // A draw asked for it before this worker took it: a
@@ -2086,10 +2182,32 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
+                            // Cleared after `_making` drops (declaration order
+                            // drops `_making` first, then `_clear_urgent`), so
+                            // `p.maker` is cleared before `WORKER_URGENT[i]`.
+                            struct ClearUrgent(Option<&'static AtomicBool>);
+                            impl Drop for ClearUrgent {
+                                fn drop(&mut self) {
+                                    if let Some(flag) = self.0 {
+                                        flag.store(false, Ordering::Release);
+                                    }
+                                }
+                            }
+                            let urgent = WORKER_URGENT.get(i);
+                            let _clear_urgent = ClearUrgent(urgent);
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            // A draw-requested pipeline (either already asked
+                            // when popped, or marked urgent mid-wait while
+                            // blocked in `COMPILE_GATE`) bypasses the
+                            // background cold-compile gate independently of
+                            // whether `DuplicateHandle` succeeded.
+                            super::blobs::with_compile_gate_bypass(
+                                p.asked.load(Ordering::Relaxed) != u64::MAX,
+                                urgent,
+                                || p.make(),
+                            );
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -2161,6 +2279,12 @@ const BOOST_RAISED: u8 = 2;
 /// ([`after_made`]). Set and cleared only under the worker's lock
 /// ([`PRIORITY_LOCKS`]); read without it only to skip taking it.
 static BOOSTED: [AtomicU8; BOOSTABLE] = [const { AtomicU8::new(BOOST_NONE) }; BOOSTABLE];
+
+/// Per-worker urgent compile-gate bypass flags, set by [`boost_maker`]
+/// independently of [`WORKER_HANDLES`] / priority boosting so a failed
+/// `DuplicateHandle` never leaves a mid-wait requested pipeline stuck in
+/// `COMPILE_GATE`.
+static WORKER_URGENT: [AtomicBool; BOOSTABLE] = [const { AtomicBool::new(false) }; BOOSTABLE];
 
 /// Taken around each change of worker `i`'s priority and of its mark in
 /// [`BOOSTED`], by the worker and by the threads that raise it: every
@@ -2316,12 +2440,31 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
     raise_marked(lock, mark, || target() == Some(i), || raise(i))
 }
 
+/// Marks the worker making `p` as urgent for `COMPILE_GATE` and wakes the
+/// gate once, independently of whether `DuplicateHandle` / thread-priority
+/// boosting succeeded.
+fn mark_worker_urgent_in(p: &Pending, urgent: &[AtomicBool], wake: impl FnOnce()) -> bool {
+    let Some(i) = boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some()) else {
+        return false;
+    };
+    let Some(flag) = urgent.get(i) else { return false };
+    if !flag.swap(true, Ordering::Release) {
+        wake();
+        return true;
+    }
+    false
+}
+
 /// Raises the worker making `p` to normal priority, for a thread that waits
 /// for it: a below-normal worker is otherwise preempted by the title's own
 /// threads while the title's render thread waits on it (priority
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
 fn boost_maker(p: &Pending) {
+    // Always wake `COMPILE_GATE` independently of `WORKER_HANDLES[i]` /
+    // `SetThreadPriority`, so a failed `DuplicateHandle` never leaves a
+    // draw-requested pipeline waiting behind background warmup compiles.
+    mark_worker_urgent_in(p, &WORKER_URGENT, super::blobs::wake_compile_gate);
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
@@ -2714,13 +2857,26 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+        // Hold workers scale with logical CPUs up to 24 on >=16 GiB hosts while
+        // cold driver compiles stay bounded by `memory_cap(ram_gib)`. Low-RAM
+        // (<=12 GiB, e.g. 8 GiB reported as 7) and unknown-RAM hosts keep the
+        // conservative RAM cap.
+        assert_eq!(hold_workers_for(12, Some(7)), 4);
+        assert_eq!(hold_workers_for(12, Some(8)), 4);
+        assert_eq!(hold_workers_for(12, Some(12)), 4);
+        assert_eq!(hold_workers_for(12, None), 8);
+        assert_eq!(hold_workers_for(12, Some(15)), 12);
+        assert_eq!(hold_workers_for(12, Some(23)), 12);
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(16, Some(31)), 16);
+        assert_eq!(hold_workers_for(32, Some(63)), 24);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
         assert_eq!(hold_workers_for(1, None), 2);
+        assert_eq!(memory_cap(Some(15)), 4);
+        assert_eq!(memory_cap(Some(23)), 6);
+        assert_eq!(memory_cap(Some(31)), 12);
+        assert_eq!(memory_cap(Some(63)), 16);
+        assert_eq!(memory_cap(Some(255)), 24);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
@@ -2729,6 +2885,67 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn fast_skip_marks_only_unqueued_unasked_pipelines_once() {
+        let p = pending("pixel", "listed-unasked");
+        assert!(try_mark_warmed_unasked(&p));
+        assert!(p.warmed.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // Never double-counts if seen again.
+        assert!(!try_mark_warmed_unasked(&p));
+
+        // Refuses if a draw already asked, if marked for world load, if made,
+        // or if already queued/making.
+        let asked = pending("pixel", "listed-asked");
+        asked.asked.store(1, Ordering::Relaxed);
+        assert!(!try_mark_warmed_unasked(&asked));
+        assert!(!asked.warmed.load(Ordering::Relaxed));
+
+        let world = pending("pixel", "listed-world");
+        world.world.store(true, Ordering::Relaxed);
+        assert!(!try_mark_warmed_unasked(&world));
+
+        let queued = pending("pixel", "listed-queued");
+        queued.queue_state.store(QUEUED, Ordering::Relaxed);
+        assert!(!try_mark_warmed_unasked(&queued));
+
+        let made = pending("pixel", "listed-made");
+        let _ = made.made.set(None);
+        assert!(!try_mark_warmed_unasked(&made));
+    }
+
+    #[test]
+    fn a_failed_priority_handle_still_wakes_compile_gate_for_mid_wait_draw() {
+        let locks = [const { Mutex::new(()) }; 4];
+        let marks = [const { AtomicU8::new(BOOST_NONE) }; 4];
+        let urgent = [const { AtomicBool::new(false) }; 4];
+        let p = pending("compute", "mid-wait-no-handle");
+        p.maker.store(worker_id(2), Ordering::Release);
+
+        // Priority boost fails (e.g. `DuplicateHandle` returned 0 -> `WORKER_HANDLES[2] == 0`),
+        // leaving `marks[2] == BOOST_NONE`.
+        assert!(!boost_maker_in(&p, &locks, &marks, |_| false));
+        assert_eq!(marks[2].load(Ordering::SeqCst), BOOST_NONE);
+
+        // `mark_worker_urgent_in` still marks worker 2 urgent and wakes the
+        // compile gate once, completely independently of `WORKER_HANDLES`.
+        let mut wakes = 0;
+        assert!(mark_worker_urgent_in(&p, &urgent, || wakes += 1));
+        assert!(urgent[2].load(Ordering::Acquire));
+        assert_eq!(wakes, 1);
+
+        // Second wait on the same worker does not re-wake unnecessarily.
+        assert!(!mark_worker_urgent_in(&p, &urgent, || wakes += 1));
+        assert_eq!(wakes, 1);
+
+        // Once the pipeline is finished, no worker is marked or woken.
+        let _ = p.made.set(None);
+        urgent[2].store(false, Ordering::Release);
+        assert!(!mark_worker_urgent_in(&p, &urgent, || wakes += 1));
+        assert!(!urgent[2].load(Ordering::Acquire));
+        assert_eq!(wakes, 1);
     }
 
     #[test]
