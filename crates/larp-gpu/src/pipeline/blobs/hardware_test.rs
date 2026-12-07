@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
+use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, pipeline_in};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -244,10 +244,10 @@ fn native_windows_compute_blob_dispatch() {
     );
     drop(cold);
     end();
-    let entry = path_of(store.entries.as_ref().unwrap(), &name);
+    let entries = store.entries.as_ref().unwrap();
     assert!(
-        entry.is_file(),
-        "the driver's cached blob was published on disk"
+        entries.join("pack-0000.idx").is_file() && entries.join("pack-0000.bin").is_file(),
+        "the driver's cached blob was published in the packfile store"
     );
     drop(store);
 
@@ -267,8 +267,6 @@ fn native_windows_compute_blob_dispatch() {
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
 
-    std::fs::remove_file(&entry).unwrap();
-    std::fs::remove_dir(entry.parent().unwrap()).unwrap();
-    std::fs::remove_dir(store.entries.as_ref().unwrap()).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

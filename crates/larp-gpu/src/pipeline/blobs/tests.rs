@@ -138,35 +138,37 @@ fn disk(root: &Path, identity: WindowsIdentity) -> Store {
     Store::new(root, Scope::NativeWindows(Some(identity)), CAP)
 }
 
-fn entry(store: &Store) -> PathBuf {
-    path_of(store.entries.as_deref().unwrap(), PSO)
-}
-
-/// How long the writer may take to finish a store's entries before the
-/// test calls it hung. Only a guard against a hang: the writer is one
-/// thread below normal priority behind every test's entries, which a
-/// loaded runner has taken more than 5 s to reach, so no test asserts how
-/// soon an entry is written.
-const HANG_GUARD: Duration = Duration::from_secs(120);
-
-/// Waits until the writer has finished with every entry `store` gave it
-/// (it takes each off `store.pending` once written, or once its write
-/// failed), then asserts that the entry on disk is `blob`.
-fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
+fn await_pending_drain(store: &Store) {
     let began = Instant::now();
     while !store.pending.lock().unwrap().is_empty() {
         assert!(
             began.elapsed() < HANG_GUARD,
-            "the writer still had {path:?} after {HANG_GUARD:?}"
+            "the writer still had pending blobs for {:?} after {HANG_GUARD:?}",
+            store.entries
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let bytes = [header(blob).as_slice(), blob].concat();
+}
+
+/// Waits until the writer has finished with every entry `store` gave it
+/// (it takes each off `store.pending` once written, or once its write
+/// failed), then asserts that `name` is persisted in the packfile store.
+fn await_persistence_for(store: &Store, blob_name: &str, blob: &[u8]) {
+    await_pending_drain(store);
+    let entries = store.entries.as_deref().unwrap();
     assert!(
-        fs::read(&path).is_ok_and(|actual| actual == bytes),
-        "entry did not reach disk: {path:?}"
+        entries.join("pack-0000.idx").is_file() && entries.join("pack-0000.bin").is_file(),
+        "packfile files missing in {entries:?}"
     );
+    assert!(store.on_disk(blob_name), "entry missing from index: {blob_name}");
+    assert!(
+        matches!(read(store, blob_name), Found::Blob(ref actual) if &**actual == blob),
+        "entry did not round-trip from store: {blob_name}"
+    );
+}
+
+fn await_persistence(store: &Store, blob: &[u8]) {
+    await_persistence_for(store, PSO, blob);
 }
 
 #[test]
@@ -257,7 +259,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         ("blobs-pix", b"legacy PIX blob".as_slice()),
     ];
     for (folder, blob) in legacy_blobs {
-        write(&scratch.0.join(folder), PSO, blob, false);
+        write_loose(&scratch.0.join(folder), PSO, blob, false);
     }
 
     let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
@@ -304,26 +306,44 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
         await_persistence(&store, blob);
     }
 
-    let a = disk(&scratch.0, A);
-    let path = entry(&a);
-    let mut broken = fs::read(&path).unwrap();
+    // A damaged legacy loose file is rejected by checksum before calling the
+    // driver and repaired into the active packfile segment.
+    let loose_id = WindowsIdentity { driver: 30, ..A };
+    let loose_store = disk(&scratch.0, loose_id);
+    let loose_dir = loose_store.entries.clone().unwrap();
+    drop(loose_store);
+    write_loose(&loose_dir, PSO, BLOB_A, false);
+    let loose_path = path_of(&loose_dir, PSO);
+    let mut broken = fs::read(&loose_path).unwrap();
     broken[HEADER] ^= 1;
-    fs::write(&path, broken).unwrap();
+    fs::write(&loose_path, broken).unwrap();
+    let loose_store = disk(&scratch.0, loose_id);
     assert!(
-        a.on_disk(PSO),
-        "prewarm stat still sees a file of the expected size"
+        loose_store.on_disk(PSO),
+        "prewarm still sees the loose file of the expected size"
     );
-    driver.request(&a, BLOB_A, false);
+    driver.request(&loose_store, BLOB_A, false);
     driver.assert_calls(&[Call::Compiled]); // The failed checksum stopped the driver call.
-    await_persistence(&a, BLOB_A);
+    await_persistence(&loose_store, BLOB_A);
+    drop(loose_store);
+
+    let loose_store = disk(&scratch.0, loose_id);
+    driver.request(&loose_store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    drop(loose_store);
+
+    // An incompatible packfile entry refused by the driver is compiled anew
+    // and replaced in the packfile while other scopes stay warm.
+    let incompatible = b"intact blob the test driver will reject";
+    let a = disk(&scratch.0, A);
+    a.pack
+        .as_ref()
+        .unwrap()
+        .write(pack::hex16(PSO).unwrap(), incompatible, true)
+        .unwrap();
     drop(a);
 
     let a = disk(&scratch.0, A);
-    driver.request(&a, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
-
-    let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true);
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -347,7 +367,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         (true, Some(build), "blobs-pix"),
     ] {
         let legacy = scratch.0.join(folder);
-        write(&legacy, PSO, BLOB_A, false);
+        write_loose(&legacy, PSO, BLOB_A, false);
         let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));
@@ -518,4 +538,307 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+/// How long the writer may take to finish a store's entries before the
+/// test calls it hung. Only a guard against a hang: the writer is one
+/// thread below normal priority behind every test's entries, which a
+/// loaded runner has taken more than 5 s to reach, so no test asserts how
+/// soon an entry is written.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+fn pso_named(tag: &[u8]) -> String {
+    name("compute", tag, &[tag], "")
+}
+
+fn pipeline_store_write(store: &Store, blob_name: &str, payload: &[u8]) {
+    let res = pipeline_in(
+        Some(store),
+        blob_name,
+        "compute",
+        |cached| {
+            assert!(cached.is_none(), "unexpected cached hit for {blob_name}");
+            Ok(Arc::<[u8]>::from(payload))
+        },
+        |pso| Ok(pso.clone()),
+    );
+    assert_eq!(&*res.unwrap(), payload);
+}
+
+#[test]
+fn packfile_write_reopen_has_and_read_round_trip() {
+    let scratch = Scratch::new();
+    let name1 = pso_named(b"pack-rt-1");
+    let name2 = pso_named(b"pack-rt-2");
+    let name3 = pso_named(b"pack-rt-3");
+    let missing = pso_named(b"pack-missing");
+    let data1 = b"first compiled PSO payload with non-16 length";
+    let data2 = vec![0x5Au8; 4096 + 7];
+    let data3 = b"appended while earlier segment slice is mapped";
+
+    let store = disk(&scratch.0, A);
+    pipeline_store_write(&store, &name1, data1);
+    pipeline_store_write(&store, &name2, &data2);
+    await_persistence_for(&store, &name1, data1);
+    await_persistence_for(&store, &name2, &data2);
+
+    let entries = store.entries.as_deref().unwrap();
+    assert!(!path_of(entries, &name1).exists(), "must not create loose shard files");
+    assert!(!path_of(entries, &name2).exists(), "must not create loose shard files");
+    drop(store);
+
+    // Reopen fresh store: both blobs must be present and mapped on Windows.
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(&name1));
+    assert!(reopened.on_disk(&name2));
+    assert!(!reopened.on_disk(&missing));
+
+    let read1 = match read(&reopened, &name1) {
+        Found::Blob(b) => b,
+        _ => panic!("expected blob 1 on reopen"),
+    };
+    let read2 = match read(&reopened, &name2) {
+        Found::Blob(b) => b,
+        _ => panic!("expected blob 2 on reopen"),
+    };
+    assert_eq!(&*read1, data1);
+    assert_eq!(&*read2, data2.as_slice());
+    #[cfg(windows)]
+    {
+        assert!(read1.is_mapped(), "reopened segment must serve via MapViewOfFile");
+        assert!(read2.is_mapped(), "reopened segment must serve via MapViewOfFile");
+    }
+
+    // Append another blob into the reopened active segment while read1/read2 are mapped.
+    pipeline_store_write(&reopened, &name3, data3);
+    await_persistence_for(&reopened, &name3, data3);
+    assert_eq!(&*read1, data1);
+    assert!(reopened.on_disk(&name3));
+    let read3 = match read(&reopened, &name3) {
+        Found::Blob(b) => b,
+        _ => panic!("expected newly appended blob 3"),
+    };
+    assert_eq!(&*read3, data3);
+    drop(read1);
+    drop(read2);
+    drop(read3);
+    drop(reopened);
+
+    // Third reopen: all three blobs are present and mapped.
+    let final_store = disk(&scratch.0, A);
+    for (blob_name, expected) in [
+        (&name1, data1.as_slice()),
+        (&name2, data2.as_slice()),
+        (&name3, data3.as_slice()),
+    ] {
+        assert!(final_store.on_disk(blob_name));
+        let got = match read(&final_store, blob_name) {
+            Found::Blob(b) => b,
+            _ => panic!("expected {blob_name} on final reopen"),
+        };
+        assert_eq!(&*got, expected);
+        #[cfg(windows)]
+        assert!(got.is_mapped());
+    }
+}
+
+#[test]
+fn packfile_torn_tail_recovery_truncates_corrupt_tails_and_recovers_valid_blobs() {
+    use std::io::Write;
+
+    let scratch = Scratch::new();
+    let name1 = pso_named(b"torn-1");
+    let name2 = pso_named(b"torn-2");
+    let name3 = pso_named(b"torn-3");
+    let data1 = b"valid blob one";
+    let data2 = b"valid blob two with more bytes";
+    let data3 = b"valid blob three appended after recovery";
+
+    let store = disk(&scratch.0, A);
+    pipeline_store_write(&store, &name1, data1);
+    pipeline_store_write(&store, &name2, data2);
+    await_persistence_for(&store, &name1, data1);
+    await_persistence_for(&store, &name2, data2);
+    let entries = store.entries.clone().unwrap();
+    drop(store);
+
+    let bin_path = entries.join("pack-0000.bin");
+    let idx_path = entries.join("pack-0000.idx");
+    let clean_bin_len = fs::metadata(&bin_path).unwrap().len();
+    let clean_idx_len = fs::metadata(&idx_path).unwrap().len();
+
+    // Case 1: torn trailing bytes appended to data file only.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&bin_path)
+        .unwrap()
+        .write_all(b"PKR1partial_torn_record_bytes")
+        .unwrap();
+    assert!(fs::metadata(&bin_path).unwrap().len() > clean_bin_len);
+    {
+        let recovered = disk(&scratch.0, A);
+        assert_eq!(fs::metadata(&bin_path).unwrap().len(), clean_bin_len);
+        assert_eq!(fs::metadata(&idx_path).unwrap().len(), clean_idx_len);
+        assert!(matches!(read(&recovered, &name1), Found::Blob(ref b) if &**b == data1));
+        assert!(matches!(read(&recovered, &name2), Found::Blob(ref b) if &**b == data2));
+    }
+
+    // Case 2: torn partial index record appended to index file only.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&idx_path)
+        .unwrap()
+        .write_all(&[0xAB; 19])
+        .unwrap();
+    assert!(fs::metadata(&idx_path).unwrap().len() > clean_idx_len);
+    {
+        let recovered = disk(&scratch.0, A);
+        assert_eq!(fs::metadata(&bin_path).unwrap().len(), clean_bin_len);
+        assert_eq!(fs::metadata(&idx_path).unwrap().len(), clean_idx_len);
+        assert!(matches!(read(&recovered, &name1), Found::Blob(ref b) if &**b == data1));
+        assert!(matches!(read(&recovered, &name2), Found::Blob(ref b) if &**b == data2));
+    }
+
+    // Case 3: full corrupt index record pointing past EOF + trailing garbage in .bin.
+    {
+        let mut idx_f = fs::OpenOptions::new().append(true).open(&idx_path).unwrap();
+        idx_f.write_all(&[0x42; 40]).unwrap();
+        let mut bin_f = fs::OpenOptions::new().append(true).open(&bin_path).unwrap();
+        bin_f.write_all(&[0u8; 64]).unwrap();
+    }
+    {
+        let recovered = disk(&scratch.0, A);
+        assert_eq!(fs::metadata(&bin_path).unwrap().len(), clean_bin_len);
+        assert_eq!(fs::metadata(&idx_path).unwrap().len(), clean_idx_len);
+        assert!(recovered.on_disk(&name1));
+        assert!(recovered.on_disk(&name2));
+        assert!(!recovered.on_disk(&name3));
+
+        // Subsequent writes continue appending cleanly after truncation.
+        pipeline_store_write(&recovered, &name3, data3);
+        await_persistence_for(&recovered, &name3, data3);
+    }
+
+    let final_store = disk(&scratch.0, A);
+    assert!(matches!(read(&final_store, &name1), Found::Blob(ref b) if &**b == data1));
+    assert!(matches!(read(&final_store, &name2), Found::Blob(ref b) if &**b == data2));
+    assert!(matches!(read(&final_store, &name3), Found::Blob(ref b) if &**b == data3));
+}
+
+#[test]
+fn packfile_falls_back_to_preexisting_loose_blob_and_migrates_repairs() {
+    let scratch = Scratch::new();
+    let loose_good = pso_named(b"loose-good");
+    let loose_bad = pso_named(b"loose-bad");
+    let packed_new = pso_named(b"packed-new");
+
+    let initial = disk(&scratch.0, A);
+    let entries_dir = initial.entries.clone().unwrap();
+    drop(initial);
+
+    // Pre-populate legacy 256-subdir loose blobs inside the scoped folder.
+    write_loose(&entries_dir, &loose_good, BLOB_A, false);
+    write_loose(&entries_dir, &loose_bad, BLOB_B, false);
+    let bad_path = path_of(&entries_dir, &loose_bad);
+    let mut bad_bytes = fs::read(&bad_path).unwrap();
+    bad_bytes[HEADER] ^= 0xFF;
+    fs::write(&bad_path, bad_bytes).unwrap();
+
+    // Opening should serve the good loose blob without creating any packfile yet.
+    let store = disk(&scratch.0, A);
+    assert!(store.on_disk(&loose_good));
+    assert!(!entries_dir.join("pack-0000.bin").exists());
+    assert!(matches!(read(&store, &loose_good), Found::Blob(ref b) if &**b == BLOB_A));
+
+    // A new blob writes into the packfile while the good loose blob stays readable.
+    pipeline_store_write(&store, &packed_new, b"new packed blob");
+    await_persistence_for(&store, &packed_new, b"new packed blob");
+    assert!(matches!(read(&store, &loose_good), Found::Blob(ref b) if &**b == BLOB_A));
+
+    // Damaged loose blob is repaired into the packfile.
+    assert!(matches!(read(&store, &loose_bad), Found::Damaged));
+    pipeline_store_write(&store, &loose_bad, BLOB_B);
+    await_persistence_for(&store, &loose_bad, BLOB_B);
+    drop(store);
+
+    let reopened = disk(&scratch.0, A);
+    assert!(matches!(read(&reopened, &loose_good), Found::Blob(ref b) if &**b == BLOB_A));
+    assert!(matches!(read(&reopened, &packed_new), Found::Blob(ref b) if &**b == b"new packed blob"));
+    let repaired = match read(&reopened, &loose_bad) {
+        Found::Blob(b) => b,
+        _ => panic!("expected repaired loose blob in packfile"),
+    };
+    assert_eq!(&*repaired, BLOB_B);
+    #[cfg(windows)]
+    assert!(repaired.is_mapped(), "repaired entry now lives in mmapped packfile");
+}
+
+#[test]
+fn packfile_rotates_segments_across_threshold_and_maps_closed_segments() {
+    let scratch = Scratch::new();
+    // 256-byte cap: 16B header + 2 * (32B rec header + 64B payload) = 208B <= 256B;
+    // 3rd 64B payload pushes to 304B > 256B -> rotates to pack-0001;
+    // 4th oversized 300B payload rotates to pack-0002 and still succeeds.
+    let store = Store::new_with_segment_limit(&scratch.0, Scope::NativeWindows(Some(A)), CAP, 256);
+    let n1 = pso_named(b"rot-1");
+    let n2 = pso_named(b"rot-2");
+    let n3 = pso_named(b"rot-3");
+    let n4 = pso_named(b"rot-4");
+    let b1 = vec![0x11u8; 64];
+    let b2 = vec![0x22u8; 64];
+    let b3 = vec![0x33u8; 64];
+    let b4 = vec![0x44u8; 300];
+
+    for (k, v) in [(&n1, &b1), (&n2, &b2), (&n3, &b3), (&n4, &b4)] {
+        pipeline_store_write(&store, k, v);
+    }
+    await_pending_drain(&store);
+
+    let entries = store.entries.as_deref().unwrap();
+    assert!(entries.join("pack-0000.bin").is_file());
+    assert!(entries.join("pack-0000.idx").is_file());
+    assert!(entries.join("pack-0001.bin").is_file());
+    assert!(entries.join("pack-0001.idx").is_file());
+    assert!(entries.join("pack-0002.bin").is_file());
+    assert!(entries.join("pack-0002.idx").is_file());
+    assert!(!entries.join("pack-0003.bin").exists());
+    assert!(fs::metadata(entries.join("pack-0000.bin")).unwrap().len() <= 256);
+    assert!(fs::metadata(entries.join("pack-0001.bin")).unwrap().len() <= 256);
+
+    // Closed segments (0 and 1) are already mmapped in the writing process on Windows.
+    for (k, expected, should_be_mapped) in [
+        (&n1, b1.as_slice(), true),
+        (&n2, b2.as_slice(), true),
+        (&n3, b3.as_slice(), true),
+        (&n4, b4.as_slice(), false),
+    ] {
+        assert!(store.on_disk(k));
+        let got = match read(&store, k) {
+            Found::Blob(b) => b,
+            _ => panic!("missing {k}"),
+        };
+        assert_eq!(&*got, expected);
+        #[cfg(windows)]
+        if should_be_mapped {
+            assert!(got.is_mapped(), "closed rotated segment for {k} should be mapped");
+        }
+    }
+    drop(store);
+
+    let reopened = Store::new_with_segment_limit(&scratch.0, Scope::NativeWindows(Some(A)), CAP, 256);
+    for (k, expected) in [
+        (&n1, b1.as_slice()),
+        (&n2, b2.as_slice()),
+        (&n3, b3.as_slice()),
+        (&n4, b4.as_slice()),
+    ] {
+        assert!(reopened.on_disk(k));
+        let got = match read(&reopened, k) {
+            Found::Blob(b) => b,
+            _ => panic!("missing {k} after reopen"),
+        };
+        assert_eq!(&*got, expected);
+        #[cfg(windows)]
+        assert!(got.is_mapped(), "{k} should be mapped after reopen");
+    }
 }

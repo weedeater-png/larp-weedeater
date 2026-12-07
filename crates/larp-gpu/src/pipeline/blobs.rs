@@ -52,6 +52,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
+#[path = "blobs/pack.rs"]
+mod pack;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 mod tests;
@@ -95,6 +97,7 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    pack: Option<Arc<pack::PackStore>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -163,6 +166,15 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        Self::new_with_segment_limit(root, scope, retained_cap, pack::SEGMENT_MAX_BYTES)
+    }
+
+    fn new_with_segment_limit(
+        root: &Path,
+        scope: Scope<'_>,
+        retained_cap: u64,
+        segment_max_bytes: u64,
+    ) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -174,16 +186,28 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let pack = entries
+            .as_ref()
+            .map(|dir| Arc::new(pack::PackStore::open(dir.clone(), segment_max_bytes)));
+        Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        let (Some(dir), Some(pack)) = (&self.entries, &self.pack) else {
+            return false;
+        };
+        if let Some(key) = pack::hex16(name) {
+            if pack.contains(&key) {
+                return true;
+            }
+            if !pack.may_have_loose(&key) {
+                return false;
+            }
+        }
+        std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
     }
 }
 
@@ -539,31 +563,58 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(pack::BlobData),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the packfile store,
+/// or in a legacy loose blob file.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(pack::BlobData::shared(blob.clone()));
     }
-    let Some(dir) = &store.entries else { return Found::Absent };
+    let (Some(dir), Some(pack)) = (&store.entries, &store.pack) else {
+        return Found::Absent;
+    };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    let key = pack::hex16(name);
+    if let Some(key) = key {
+        match pack.get(&key) {
+            Ok(Some(blob)) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(blob);
+            }
+            Ok(None) if !pack.may_have_loose(&key) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Absent;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+        }
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => {
+        Ok(mut bytes) => {
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                bytes.copy_within(HEADER.., 0);
+                bytes.truncate(bytes.len() - HEADER);
+                Found::Blob(pack::BlobData::owned(bytes))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -803,7 +854,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pack: Arc<pack::PackStore>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -812,7 +870,7 @@ enum Job {
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
+    let (Some(dir), Some(pack)) = (&store.entries, &store.pack) else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
@@ -821,6 +879,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        pack: pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -865,8 +924,9 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pack, pending, name, blob, replace } => {
+                        write(&dir, &pack, &name, &blob, replace);
+                        drop(pack);
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
@@ -889,15 +949,50 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// Writes the entry named `name` (the writer's thread): appended into the active
+/// packfile segment for 32-hex names, falling back to a loose file otherwise.
+fn write(dir: &Path, pack: &pack::PackStore, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
-    let path = path_of(dir, name);
-    if !replace && path.is_file() {
+    if let Some(key) = pack::hex16(name) {
+        let began = Instant::now();
+        let written = pack.write(key, blob, replace);
+        COUNTS.write.add(began.elapsed());
+        match written {
+            Ok(Some(bytes)) => {
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %e, dir = %dir.display(), "pipeline blobs: an entry was not written");
+                }
+            }
+        }
         return;
     }
     let began = Instant::now();
+    let written = write_loose_inner(dir, name, blob, replace);
+    COUNTS.write.add(began.elapsed());
+    match written {
+        Ok(Some(bytes)) => {
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, path = %path_of(dir, name).display(), "pipeline blobs: an entry was not written");
+            }
+        }
+    }
+}
+
+fn write_loose_inner(dir: &Path, name: &str, blob: &[u8], replace: bool) -> std::io::Result<Option<u64>> {
+    let path = path_of(dir, name);
+    if !replace && path.is_file() {
+        return Ok(None);
+    }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path
         .parent()
@@ -909,19 +1004,15 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
-    match written {
-        Ok(()) => {
-            COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
-            }
-        }
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    written.map(|()| Some((HEADER + blob.len()) as u64))
+}
+
+#[cfg(test)]
+fn write_loose(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+    let _ = write_loose_inner(dir, name, blob, replace);
 }
 
 /// Called once a second by the host's sweep: at most
