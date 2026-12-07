@@ -734,6 +734,10 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded ([`Self::user_at`]).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -2319,6 +2323,43 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether user-data rows add the host's zero
+    /// ([`user_zero_wanted`]), whatever the host and the stage.
+    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
+/// user-data rows (`super::shader::USER_ZERO` says why).
+pub fn set_host_nvidia(nvidia: bool) {
+    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
+/// GPUs read their rows as before.
+fn user_zero_wanted(stage: HwStage) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_USER_ZERO.get() {
+        return wanted;
+    }
+    user_zero_for(host_nvidia(), stage)
+}
+
+/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+    nvidia && stage != HwStage::Cs
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -3139,6 +3180,8 @@ impl<'a> Lower<'a> {
             round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            user_zero: None,
+            user_zero_loading: false,
         }
     }
 
@@ -4310,6 +4353,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -15503,6 +15562,10 @@ mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        lower_image_load_cs_with(load, body).dxil
+    }
+
+    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -15580,7 +15643,7 @@ mod int_image_load_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
-        let lowered = super::lower(&super::Parts {
+        super::lower(&super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -15591,8 +15654,46 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower");
-        lowered.dxil
+        .expect("lower")
+    }
+
+    /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
+    /// (`wanted`) or not.
+    fn lower_with_user_zero(wanted: bool) -> (Vec<super::UserData>, Vec<u8>) {
+        super::TEST_USER_ZERO.set(Some(wanted));
+        let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
+        super::TEST_USER_ZERO.set(None);
+        (lowered.user_data, lowered.dxil)
+    }
+
+    #[test]
+    fn user_data_rows_add_the_host_zero() {
+        // When wanted, every user-data read adds the host's zero dword to its row (`USER_ZERO`,
+        // #433): the program reads several user-data dwords and asks for the zero once.
+        let zero = RootType::Other(crate::emit::USER_ZERO);
+        let (user_data, _) = lower_with_user_zero(true);
+        assert_eq!(user_data.iter().filter(|u| u.root == zero).count(), 1, "{user_data:?}");
+        assert!(user_data.iter().any(|u| u.root != zero), "{user_data:?}");
+        // Otherwise the translation is the one without it: no zero dword, the same DXIL as
+        // with the host's own choice for a compute program (never wanted).
+        let (user_data, dxil) = lower_with_user_zero(false);
+        assert!(user_data.iter().all(|u| u.root != zero), "{user_data:?}");
+        assert_eq!(dxil, emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
+    }
+
+    #[test]
+    fn user_zero_is_for_nvidia_graphics_stages_only() {
+        for (nvidia, stage, wanted) in [
+            (true, HwStage::Ps, true),
+            (true, HwStage::Ms, true),
+            (true, HwStage::Vs, true),
+            (true, HwStage::Cs, false),
+            (false, HwStage::Ps, false),
+            (false, HwStage::Ms, false),
+            (false, HwStage::Cs, false),
+        ] {
+            assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+        }
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
