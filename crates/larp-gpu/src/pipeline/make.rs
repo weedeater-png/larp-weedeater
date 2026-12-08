@@ -38,6 +38,15 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Not yet warmed from disk or fast-skipped.
+const WARMED_NONE: u8 = 0;
+/// Warmed/passed-over/budget-skipped by a worker and released unasked
+/// ([`Pending::release_if_unasked`]).
+const WARMED_RELEASED: u8 = 1;
+/// Fast-skipped during startup ([`try_fast_skip_listed`]) after confirming
+/// its warm-manifest blob is present in the on-disk pack index.
+const WARMED_FAST_SKIPPED: u8 = 2;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -52,10 +61,10 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
-    /// It was made with nothing asking for it and released
-    /// ([`Pending::make`]): the title's creation of it queues it no more
-    /// ([`queue`]), the first draw or dispatch with it does.
-    warmed: AtomicBool,
+    /// Warmed state (`WARMED_NONE`, `WARMED_RELEASED`, or
+    /// `WARMED_FAST_SKIPPED`): once warmed, the title's creation of it queues
+    /// it no more ([`queue`]), and the first draw or dispatch with it does.
+    warmed: AtomicU8,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
@@ -100,7 +109,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
-            warmed: AtomicBool::new(false),
+            warmed: AtomicU8::new(WARMED_NONE),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -121,7 +130,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
-            warmed: AtomicBool::new(false),
+            warmed: AtomicU8::new(WARMED_NONE),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -287,6 +296,11 @@ impl Pending {
         }
     }
 
+    /// Whether this pipeline was already warmed/released or fast-skipped.
+    fn is_warmed(&self) -> bool {
+        self.warmed.load(Ordering::Relaxed) != WARMED_NONE
+    }
+
     /// Leaves a disk-warmed pipeline available to be queued by its first
     /// draw. An ask racing the warmup observes this change under QUEUE.
     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
@@ -297,7 +311,7 @@ impl Pending {
         if self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
         }
-        self.warmed.store(true, Ordering::Relaxed);
+        self.warmed.store(WARMED_RELEASED, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -1410,7 +1424,7 @@ fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    if queue_skips_warmed(p.is_warmed(), p.world.load(Ordering::Relaxed)) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1449,7 +1463,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    if !try_fast_skip_listed(&p) {
+    if try_fast_skip_listed(&p) == FastSkip::NeedsQueue {
         queue(&p);
     }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1567,21 +1581,41 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
+/// Outcome of attempting to fast-skip a warm pipeline without entering `QUEUE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastSkip {
+    /// Newly marked `WARMED_FAST_SKIPPED` and counted once in global counters.
+    SkippedNow,
+    /// Already fast-skipped by an earlier `created()` or `listed()` call and
+    /// not requested for world-load residency; caller skips `queue()` without
+    /// re-counting global counters or re-querying the manifest/pack index.
+    AlreadyFastSkipped,
+    /// Not eligible for fast-skip; caller should hand to `queue()`.
+    NeedsQueue,
+}
+
 /// Atomically marks an unqueued, unasked, non-resident pipeline as already
-/// warmed from its on-disk blob without routing it through `QUEUE` or waking
-/// a worker. Serialized under `QUEUE` against concurrent `ready()`/`created()`.
-fn try_mark_warmed_unasked(p: &Pending) -> bool {
+/// fast-skipped from its on-disk blob without routing it through `QUEUE` or
+/// waking a worker. Serialized under `QUEUE` against concurrent
+/// `ready()`/`created()`/`listed()`.
+fn try_mark_warmed_unasked(p: &Pending) -> FastSkip {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.world.load(Ordering::Relaxed) {
+        return FastSkip::NeedsQueue;
+    }
+    let warmed = p.warmed.load(Ordering::Relaxed);
+    if warmed == WARMED_FAST_SKIPPED {
+        return FastSkip::AlreadyFastSkipped;
+    }
     if p.asked.load(Ordering::Relaxed) != u64::MAX
-        || p.world.load(Ordering::Relaxed)
         || p.made.get().is_some()
-        || p.warmed.load(Ordering::Relaxed)
+        || warmed != WARMED_NONE
         || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
     {
-        return false;
+        return FastSkip::NeedsQueue;
     }
-    p.warmed.store(true, Ordering::Relaxed);
-    true
+    p.warmed.store(WARMED_FAST_SKIPPED, Ordering::Relaxed);
+    FastSkip::SkippedNow
 }
 
 /// Fast-skips a non-resident graphics pipeline during the startup hold
@@ -1590,36 +1624,42 @@ fn try_mark_warmed_unasked(p: &Pending) -> bool {
 /// confirms its blob is already present in memory. Avoids queueing tens of
 /// thousands of already-warm pipelines only for workers to immediately release
 /// them, without blocking the caller on legacy loose-file `metadata` syscalls.
-fn try_fast_skip_listed(p: &Pending) -> bool {
-    if !HOLD.load(Ordering::Relaxed)
+fn try_fast_skip_listed(p: &Pending) -> FastSkip {
+    if p.world.load(Ordering::Relaxed) {
+        return FastSkip::NeedsQueue;
+    }
+    let warmed = p.warmed.load(Ordering::Relaxed);
+    if warmed == WARMED_FAST_SKIPPED {
+        return FastSkip::AlreadyFastSkipped;
+    }
+    if warmed != WARMED_NONE
+        || !HOLD.load(Ordering::Relaxed)
         || super::manifest::mode() != super::manifest::Mode::On
         || p.computes()
         || p.base.is_some()
         || keep_graphics_pipelines()
         || keep_drawn_pipeline(&p.key)
-        || p.world.load(Ordering::Relaxed)
         || p.asked.load(Ordering::Relaxed) != u64::MAX
-        || p.warmed.load(Ordering::Relaxed)
         || p.made.get().is_some()
         || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
         || p.shaders.is_empty()
         || super::skipped_shader(&p.shaders).is_some()
     {
-        return false;
+        return FastSkip::NeedsQueue;
     }
     let Some(expected) = super::manifest::expected_bytes(&p.key) else {
-        return false;
+        return FastSkip::NeedsQueue;
     };
     if !super::blobs::on_disk_bytes_indexed(&expected) {
-        return false;
+        return FastSkip::NeedsQueue;
     }
-    if !try_mark_warmed_unasked(p) {
-        return false;
+    let outcome = try_mark_warmed_unasked(p);
+    if outcome == FastSkip::SkippedNow {
+        FAST_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+        super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
-    FAST_SKIPPED.fetch_add(1, Ordering::Relaxed);
-    super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
-    super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
-    true
+    outcome
 }
 
 fn listed() {
@@ -1645,17 +1685,20 @@ fn listed() {
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
             LISTED_COUNT.fetch_add(1, Ordering::Relaxed);
-            if try_fast_skip_listed(&p) {
-                fast_skipped += 1;
-                LISTED_WARM.fetch_add(1, Ordering::Relaxed);
-            } else {
-                if check_warm_for_skip
-                    && listed_blob_warm(super::manifest::expected_bytes(p.key()), super::blobs::on_disk_bytes)
-                {
+            match try_fast_skip_listed(&p) {
+                FastSkip::SkippedNow | FastSkip::AlreadyFastSkipped => {
+                    fast_skipped += 1;
                     LISTED_WARM.fetch_add(1, Ordering::Relaxed);
                 }
-                queue(&p);
-                queued += 1;
+                FastSkip::NeedsQueue => {
+                    if check_warm_for_skip
+                        && listed_blob_warm(super::manifest::expected_bytes(p.key()), super::blobs::on_disk_bytes)
+                    {
+                        LISTED_WARM.fetch_add(1, Ordering::Relaxed);
+                    }
+                    queue(&p);
+                    queued += 1;
+                }
             }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
@@ -2896,7 +2939,7 @@ mod tests {
         for pipeline in [&*base, &quad] {
             pipeline.queue_state.store(MAKING, Ordering::Relaxed);
             assert!(!pipeline.release_if_unasked(true));
-            assert!(!pipeline.warmed.load(Ordering::Relaxed));
+            assert!(!pipeline.is_warmed());
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), MAKING);
 
             pipeline.asked.store(0, Ordering::Relaxed);
@@ -2905,7 +2948,7 @@ mod tests {
 
             pipeline.asked.store(u64::MAX, Ordering::Relaxed);
             assert!(pipeline.release_if_unasked(false));
-            assert!(pipeline.warmed.load(Ordering::Relaxed));
+            assert!(pipeline.is_warmed());
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
     }
@@ -3126,30 +3169,55 @@ mod tests {
     #[test]
     fn fast_skip_marks_only_unqueued_unasked_pipelines_once() {
         let p = pending("pixel", "listed-unasked");
-        assert!(try_mark_warmed_unasked(&p));
-        assert!(p.warmed.load(Ordering::Relaxed));
+        assert_eq!(try_mark_warmed_unasked(&p), FastSkip::SkippedNow);
+        assert!(p.is_warmed());
+        assert_eq!(p.warmed.load(Ordering::Relaxed), WARMED_FAST_SKIPPED);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        // Never double-counts if seen again.
-        assert!(!try_mark_warmed_unasked(&p));
+        // A second visit (e.g. `listed()` seeing a pipeline already fast-skipped
+        // by `created()`) recognizes it as `AlreadyFastSkipped` without
+        // double-counting global fast-skip counters or falling through to `queue()`.
+        assert_eq!(try_mark_warmed_unasked(&p), FastSkip::AlreadyFastSkipped);
+        let before = FAST_SKIPPED.load(Ordering::Relaxed);
+        assert_eq!(try_fast_skip_listed(&p), FastSkip::AlreadyFastSkipped);
+        assert_eq!(FAST_SKIPPED.load(Ordering::Relaxed), before);
+
+        // If `LARP_KEEP_WORLD_LOAD=1` later marks the same pipeline for
+        // world-load residency, fast-skip must yield `NeedsQueue` so `queue()`
+        // compiles and keeps it resident.
+        p.world.store(true, Ordering::Relaxed);
+        assert_eq!(try_fast_skip_listed(&p), FastSkip::NeedsQueue);
+        assert_eq!(try_mark_warmed_unasked(&p), FastSkip::NeedsQueue);
+
+        // A worker-released pipeline (cold compile, budget-skip, or manifest off)
+        // is `WARMED_RELEASED`, NOT `AlreadyFastSkipped`, so `listed()` does not
+        // falsely count it as manifest-warm while `queue()` still skips it.
+        let released = pending("pixel", "worker-released");
+        released.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(released.release_if_unasked(false));
+        assert!(released.is_warmed());
+        assert_eq!(released.warmed.load(Ordering::Relaxed), WARMED_RELEASED);
+        assert_eq!(try_mark_warmed_unasked(&released), FastSkip::NeedsQueue);
+        assert_eq!(try_fast_skip_listed(&released), FastSkip::NeedsQueue);
+        assert!(queue_skips_warmed(released.is_warmed(), false));
 
         // Refuses if a draw already asked, if marked for world load, if made,
         // or if already queued/making.
         let asked = pending("pixel", "listed-asked");
         asked.asked.store(1, Ordering::Relaxed);
-        assert!(!try_mark_warmed_unasked(&asked));
-        assert!(!asked.warmed.load(Ordering::Relaxed));
+        assert_eq!(try_mark_warmed_unasked(&asked), FastSkip::NeedsQueue);
+        assert!(!asked.is_warmed());
 
         let world = pending("pixel", "listed-world");
         world.world.store(true, Ordering::Relaxed);
-        assert!(!try_mark_warmed_unasked(&world));
+        assert_eq!(try_mark_warmed_unasked(&world), FastSkip::NeedsQueue);
 
         let queued = pending("pixel", "listed-queued");
         queued.queue_state.store(QUEUED, Ordering::Relaxed);
-        assert!(!try_mark_warmed_unasked(&queued));
+        assert_eq!(try_mark_warmed_unasked(&queued), FastSkip::NeedsQueue);
 
         let made = pending("pixel", "listed-made");
         let _ = made.made.set(None);
-        assert!(!try_mark_warmed_unasked(&made));
+        assert_eq!(try_mark_warmed_unasked(&made), FastSkip::NeedsQueue);
     }
 
     #[test]
@@ -3309,7 +3377,7 @@ mod tests {
         });
         assert_eq!(skipped, None);
         assert_eq!(compiles.load(Ordering::Relaxed), 0);
-        assert!(warmup.warmed.load(Ordering::Relaxed));
+        assert!(warmup.is_warmed());
         assert_eq!(warmup.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
 
         // Once a draw asks for that skipped pipeline, it compiles even while the
@@ -3388,7 +3456,7 @@ mod tests {
         );
         assert_eq!(racing_built, Some(Some("compiled")));
         assert_eq!(racing_compiles.load(Ordering::Relaxed), 1);
-        assert!(!racing.warmed.load(Ordering::Relaxed));
+        assert!(!racing.is_warmed());
     }
 
     #[test]
@@ -3824,7 +3892,7 @@ mod tests {
             || Some("host pipeline"),
         );
         assert_eq!(made, Some(Some("host pipeline")));
-        assert!(!p.warmed.load(Ordering::Relaxed), "not released");
+        assert!(!p.is_warmed(), "not released");
 
         // Nothing asked: released, nothing made.
         let q = pending("pixel", "warm unasked");
@@ -3832,7 +3900,7 @@ mod tests {
             panic!("not made")
         });
         assert_eq!(made, None);
-        assert!(q.warmed.load(Ordering::Relaxed));
+        assert!(q.is_warmed());
         assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
 
         // Passed over for its blob on disk without the manifest: the same.
